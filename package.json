@@ -1,0 +1,15 @@
+{
+  "name": "autoparts-enrichment",
+  "version": "1.0.0",
+  "description": "Standalone tool for enriching autoparts with TecDoc IDs from supplier CSV data",
+  "private": true,
+  "scripts": {
+    "enrich": "node enrich.js",
+    "match": "node match.js",
+    "help": "node enrich.js --help"
+  },
+  "dependencies": {
+    "pg": "^8.13.0",
+    "dotenv": "^16.4.0"
+  }
+}
