@@ -5,7 +5,7 @@
  *
  * Usage:
  *   # Step 1: Load supplier CSVs into supplier_product_catalog + run analysis
- *   node enrich.js --intercars path/to/ProductInformation.csv --autoplus path/to/autoplus.csv
+ *   node enrich.js --intercars path/to/ProductInformation.csv --intercars-prices path/to/StockPrice.csv --autoplus path/to/autoplus.csv
  *
  *   # Step 1b: Run analysis only (if CSVs are already loaded)
  *   node enrich.js --analyze-only
@@ -266,10 +266,134 @@ async function parseAutoplusCsv(filePath) {
   return entries;
 }
 
+/**
+ * Parse Intercars StockPrice CSV (semicolon or tab-delimited).
+ * Columns: TOW_KOD, WAREHOUSE, AVAILABILITY, WHOLESALE_PRICE, CORE_PRICE, SUM_PRICE, RETAIL_PRICE
+ *
+ * Multiple rows may exist per TOW_KOD (one per warehouse).
+ * Returns a Map<TOW_KOD, { buy_price, sell_price }> keeping only the first occurrence.
+ */
+async function parseIntercarsStockPriceCsv(filePath) {
+  const priceMap = new Map();
+  const stream = fs.createReadStream(filePath, 'utf-8');
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  let isHeader = true;
+  let delimiter = ';';
+  let lineNumber = 0;
+  let errorCount = 0;
+  let duplicatesSkipped = 0;
+
+  for await (const line of rl) {
+    lineNumber++;
+    if (isHeader) {
+      isHeader = false;
+      if (line.includes(';')) {
+        delimiter = ';';
+      } else if (line.includes('\t')) {
+        delimiter = '\t';
+      }
+      console.log(`  StockPrice header: ${line.substring(0, 200)}...`);
+      console.log(`  Detected delimiter: ${delimiter === ';' ? 'SEMICOLON' : 'TAB'}`);
+      continue;
+    }
+
+    try {
+      const fields = splitCsvLine(line, delimiter);
+      if (fields.length < 7) continue;
+
+      const towKod = cleanField(fields[0]);
+      if (!towKod) continue;
+
+      if (priceMap.has(towKod)) {
+        duplicatesSkipped++;
+        continue;
+      }
+
+      const wholesalePrice = parseBigDecimal(safeGet(fields, 3));
+      const retailPrice = parseBigDecimal(safeGet(fields, 6));
+
+      if (wholesalePrice == null && retailPrice == null) continue;
+
+      priceMap.set(towKod, {
+        buy_price: wholesalePrice,
+        sell_price: retailPrice,
+      });
+    } catch (e) {
+      errorCount++;
+      if (errorCount <= 10) {
+        console.warn(`  Warning: line ${lineNumber}: ${e.message}`);
+      }
+    }
+  }
+
+  if (errorCount > 0) console.warn(`  Total StockPrice parse errors: ${errorCount}`);
+  if (duplicatesSkipped > 0) console.log(`  Skipped ${duplicatesSkipped} duplicate TOW_KOD rows (kept first occurrence per warehouse)`);
+  console.log(`  Parsed ${priceMap.size} unique product prices from StockPrice CSV`);
+  return priceMap;
+}
+
 // ── Database Operations ──────────────────────────────────────────────────────
 
 function emptyToNull(value) {
   return value && value.trim() ? value : null;
+}
+
+/**
+ * Collect duplicate entries (same supplier_source + supplier_code appearing more than once)
+ * and write them to a CSV for review.
+ */
+function writeDuplicatesCsv(entries, supplierSource) {
+  const seen = new Map();
+  const duplicates = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const key = `${e.supplier_source}||${e.supplier_code}`;
+    if (seen.has(key)) {
+      if (seen.get(key).count === 1) {
+        duplicates.push({ ...seen.get(key).first, occurrence: 1 });
+      }
+      seen.get(key).count++;
+      duplicates.push({ ...e, occurrence: seen.get(key).count });
+    } else {
+      seen.set(key, { first: e, count: 1 });
+    }
+  }
+
+  if (duplicates.length === 0) {
+    console.log(`  No duplicates found for ${supplierSource}`);
+    return;
+  }
+
+  if (!fs.existsSync(OUTPUT_DIR)) {
+    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  }
+
+  const filePath = path.join(OUTPUT_DIR, `duplicates-${supplierSource.toLowerCase()}.csv`);
+  const header = 'occurrence,supplier_source,supplier_code,article_number,tecdoc_number,tecdoc_supplier_id,brand,name,buy_price,sell_price,barcode,custom_code';
+  const lines = duplicates.map((d) =>
+    [
+      d.occurrence,
+      d.supplier_source,
+      d.supplier_code,
+      d.article_number || '',
+      d.tecdoc_number || '',
+      d.tecdoc_supplier_id || '',
+      d.brand || '',
+      d.name || '',
+      d.buy_price ?? '',
+      d.sell_price ?? '',
+      d.barcode || '',
+      d.custom_code || '',
+    ]
+      .map(escapeCsvField)
+      .join(',')
+  );
+  fs.writeFileSync(filePath, [header, ...lines].join('\n'), 'utf-8');
+
+  const distinctDupKeys = new Set(duplicates.map(d => `${d.supplier_source}||${d.supplier_code}`));
+  console.log(`  Wrote ${duplicates.length} duplicate rows (${distinctDupKeys.size} products) to ${filePath}`);
 }
 
 /**
@@ -279,6 +403,10 @@ function emptyToNull(value) {
  */
 async function upsertCatalog(client, entries) {
   if (entries.length === 0) return 0;
+
+  // Write duplicates report before deduplicating
+  const supplierSource = entries[0]?.supplier_source || 'UNKNOWN';
+  writeDuplicatesCsv(entries, supplierSource);
 
   // Deduplicate entire dataset first (keep last occurrence)
   const deduplicated = new Map();
@@ -763,16 +891,17 @@ Usage:
   node enrich.js [options]
 
 Options:
-  --intercars <path>   Path to Intercars ProductInformation CSV
-  --autoplus <path>    Path to Autoplus nomenclature CSV
-  --analyze-only       Skip CSV loading, run analysis on existing catalog data
-  --apply              Apply matched.csv results to autoparts table
-  --apply-file <path>  Apply a specific CSV file (for resolved ambiguous matches)
-  --help               Show this help
+  --intercars <path>          Path to Intercars ProductInformation CSV
+  --intercars-prices <path>   Path to Intercars StockPrice CSV (adds wholesale/retail prices)
+  --autoplus <path>           Path to Autoplus nomenclature CSV
+  --analyze-only              Skip CSV loading, run analysis on existing catalog data
+  --apply                     Apply matched.csv results to autoparts table
+  --apply-file <path>         Apply a specific CSV file (for resolved ambiguous matches)
+  --help                      Show this help
 
 Workflow:
   1. Load CSVs + analyze:
-     node enrich.js --intercars IC.csv --autoplus AP.csv
+     node enrich.js --intercars IC.csv --intercars-prices StockPrice.csv --autoplus AP.csv
 
   2. Review reports in output/ directory:
      - matched.csv      Confident matches (apply directly)
@@ -798,12 +927,14 @@ async function main() {
   }
 
   const intercarsIdx = args.indexOf('--intercars');
+  const intercarsPricesIdx = args.indexOf('--intercars-prices');
   const autoplusIdx = args.indexOf('--autoplus');
   const analyzeOnly = args.includes('--analyze-only');
   const applyMode = args.includes('--apply');
   const applyFileIdx = args.indexOf('--apply-file');
 
   const intercarsFile = intercarsIdx >= 0 ? args[intercarsIdx + 1] : null;
+  const intercarsPricesFile = intercarsPricesIdx >= 0 ? args[intercarsPricesIdx + 1] : null;
   const autoplusFile = autoplusIdx >= 0 ? args[autoplusIdx + 1] : null;
   const applyFile = applyFileIdx >= 0 ? args[applyFileIdx + 1] : null;
 
@@ -840,6 +971,15 @@ async function main() {
   if (intercarsFile && !intercarsFile.toLowerCase().endsWith('.csv')) {
     console.error(`Error: Intercars file must be a CSV file. Found: ${intercarsFile}`);
     console.error('   Please convert Excel files (.xlsx) to CSV format first.');
+    process.exit(1);
+  }
+  if (intercarsPricesFile && !intercarsPricesFile.toLowerCase().endsWith('.csv')) {
+    console.error(`Error: Intercars StockPrice file must be a CSV file. Found: ${intercarsPricesFile}`);
+    console.error('   Please convert Excel files (.xlsx) to CSV format first.');
+    process.exit(1);
+  }
+  if (intercarsPricesFile && !intercarsFile) {
+    console.error('Error: --intercars-prices requires --intercars (need ProductInformation CSV to match prices to)');
     process.exit(1);
   }
   if (autoplusFile && !autoplusFile.toLowerCase().endsWith('.csv')) {
@@ -892,6 +1032,27 @@ async function main() {
       if (intercarsFile) {
         console.log(`\n── Parsing Intercars CSV: ${intercarsFile}`);
         const entries = await parseIntercarsCsv(intercarsFile);
+
+        if (intercarsPricesFile) {
+          console.log(`\n── Parsing Intercars StockPrice CSV: ${intercarsPricesFile}`);
+          const priceMap = await parseIntercarsStockPriceCsv(intercarsPricesFile);
+
+          let pricesApplied = 0;
+          for (const entry of entries) {
+            const prices = priceMap.get(entry.supplier_code);
+            if (prices) {
+              entry.buy_price = prices.buy_price;
+              entry.sell_price = prices.sell_price;
+              pricesApplied++;
+            }
+          }
+          console.log(`  Merged prices for ${pricesApplied}/${entries.length} Intercars entries`);
+          const noPrice = entries.length - pricesApplied;
+          if (noPrice > 0) {
+            console.log(`  ${noPrice} entries have no matching price (TOW_KOD not found in StockPrice file)`);
+          }
+        }
+
         console.log(`── Loading ${entries.length} Intercars entries into supplier_product_catalog...`);
         const upserted = await upsertCatalog(client, entries);
         console.log(`  Upserted ${upserted} Intercars entries`);

@@ -18,7 +18,10 @@ Loads supplier CSVs and runs initial matching analysis.
 
 **Usage:**
 ```bash
-# Load CSVs and analyze
+# Load CSVs and analyze (with Intercars prices from StockPrice file)
+node enrich.js --intercars ProductInformation.csv --intercars-prices StockPrice.csv --autoplus AutoPlusBG.csv
+
+# Load CSVs without Intercars prices
 node enrich.js --intercars ProductInformation.csv --autoplus AutoPlusBG.csv
 
 # Run analysis only (if CSVs already loaded)
@@ -27,6 +30,20 @@ node enrich.js --analyze-only
 # Apply matches
 node enrich.js --apply
 ```
+
+**Intercars StockPrice CSV:**
+
+The `--intercars-prices` option reads a separate Intercars stock/price file that provides wholesale and retail prices. The file contains one row per product per warehouse. When multiple warehouse rows exist for the same `TOW_KOD`, only the first occurrence is used.
+
+| Field | Type | Used |
+|-------|------|------|
+| TOW_KOD | TEXT | Key to match against ProductInformation entries |
+| WAREHOUSE | TEXT | Ignored (first warehouse row wins) |
+| AVAILABILITY | NUMBER | Ignored |
+| WHOLESALE_PRICE | NUMBER | Mapped to `buy_price` |
+| CORE_PRICE | NUMBER | Ignored (regeneration price) |
+| SUM_PRICE | NUMBER | Ignored |
+| RETAIL_PRICE | NUMBER | Mapped to `sell_price` |
 
 ### 2. `match.js` - Matching Only (Recommended for Iteration)
 Focuses on improving match rates. Use this when supplier data is already loaded.
@@ -102,7 +119,7 @@ Edit `match.js` to adjust:
 
 1. **Initial Load** (one-time):
    ```bash
-   node enrich.js --intercars IC.csv --autoplus AP.csv
+   node enrich.js --intercars IC.csv --intercars-prices StockPrice.csv --autoplus AP.csv
    ```
 
 2. **Iterate on Matching** (repeat as needed):
