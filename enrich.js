@@ -7,7 +7,10 @@
  *   # Step 1: Load supplier CSVs into supplier_product_catalog + run analysis
  *   node enrich.js --intercars path/to/ProductInformation.csv --intercars-prices path/to/StockPrice.csv --autoplus path/to/autoplus.csv
  *
- *   # Step 1b: Run analysis only (if CSVs are already loaded)
+ *   # Step 1b: Load stock prices only (update prices for existing INTERCARS entries)
+ *   node enrich.js --intercars-prices path/to/StockPrice.csv
+ *
+ *   # Step 1c: Run analysis only (if CSVs are already loaded)
  *   node enrich.js --analyze-only
  *
  *   # Step 2: Review output/matched.csv, output/unmatched.csv
@@ -567,6 +570,122 @@ async function upsertCatalog(client, entries) {
 }
 
 /**
+ * Stream StockPrice CSV and batch UPDATE prices in supplier_product_catalog.
+ * Never loads more than BATCH_SIZE rows into memory at once — safe for 2M+ row files.
+ *
+ * Skips duplicate TOW_KOD rows (keeps first occurrence, matching script logic).
+ */
+async function streamAndUpdateStockPrices(client, filePath) {
+  console.log(`\n── Streaming StockPrice CSV: ${filePath}`);
+
+  const stream = fs.createReadStream(filePath, 'utf-8');
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  let isHeader = true;
+  let delimiter = ';';
+  let lineNumber = 0;
+  let errorCount = 0;
+  let duplicatesSkipped = 0;
+  let totalUpdated = 0;
+  let batchNumber = 0;
+
+  const seenTowKods = new Set();
+  let batch = [];
+
+  const flushBatch = async () => {
+    if (batch.length === 0) return;
+    batchNumber++;
+
+    const values = [];
+    const params = [];
+    let paramIdx = 1;
+
+    for (const row of batch) {
+      values.push(`($${paramIdx++}::varchar, $${paramIdx++}::decimal(10,2), $${paramIdx++}::decimal(10,2))`);
+      params.push(row.towKod, row.buyPrice, row.sellPrice);
+    }
+
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`
+        UPDATE supplier_product_catalog spc
+        SET
+          buy_price      = data.buy_price,
+          sell_price     = data.sell_price,
+          last_synced_at = NOW()
+        FROM (VALUES ${values.join(',')}) AS data(supplier_code, buy_price, sell_price)
+        WHERE spc.supplier_source = 'INTERCARS'
+          AND spc.supplier_code   = data.supplier_code
+          AND (data.buy_price IS NOT NULL OR data.sell_price IS NOT NULL)
+      `, params);
+      await client.query('COMMIT');
+      totalUpdated += result.rowCount;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      console.error(`  Batch ${batchNumber} failed: ${err.message}`);
+    }
+
+    batch = [];
+
+    if (totalUpdated % 100_000 === 0 && totalUpdated > 0) {
+      console.log(`  Updated ${totalUpdated.toLocaleString()} rows so far...`);
+    }
+  };
+
+  for await (const line of rl) {
+    lineNumber++;
+    if (isHeader) {
+      isHeader = false;
+      delimiter = line.includes(';') ? ';' : '\t';
+      console.log(`  StockPrice header: ${line.substring(0, 200)}...`);
+      console.log(`  Detected delimiter: ${delimiter === ';' ? 'SEMICOLON' : 'TAB'}`);
+      continue;
+    }
+
+    try {
+      const fields = splitCsvLine(line, delimiter);
+      if (fields.length < 7) continue;
+
+      const towKod = cleanField(fields[0]);
+      if (!towKod) continue;
+
+      if (seenTowKods.has(towKod)) {
+        duplicatesSkipped++;
+        continue;
+      }
+      seenTowKods.add(towKod);
+
+      const buyPrice  = parseBigDecimal(fields[3]);
+      const sellPrice = parseBigDecimal(fields[6]);
+
+      if (buyPrice == null && sellPrice == null) continue;
+
+      batch.push({ towKod, buyPrice, sellPrice });
+
+      if (batch.length >= BATCH_SIZE) {
+        await flushBatch();
+      }
+    } catch (e) {
+      errorCount++;
+      if (errorCount <= 10) console.warn(`  Warning: line ${lineNumber}: ${e.message}`);
+    }
+  }
+
+  await flushBatch(); // flush remaining rows
+
+  if (errorCount > 0)      console.warn(`  Total parse errors: ${errorCount}`);
+  if (duplicatesSkipped > 0) console.log(`  Skipped ${duplicatesSkipped.toLocaleString()} duplicate TOW_KOD rows`);
+
+  console.log(`\n══════════════════════════════════════════════`);
+  console.log(`  STOCK PRICE UPDATE COMPLETE`);
+  console.log(`══════════════════════════════════════════════`);
+  console.log(`  Lines processed:  ${(lineNumber - 1).toLocaleString()}`);
+  console.log(`  Unique TOW_KODs:  ${seenTowKods.size.toLocaleString()}`);
+  console.log(`  DB rows updated:  ${totalUpdated.toLocaleString()}`);
+  console.log(`══════════════════════════════════════════════\n`);
+}
+
+/**
  * Check how many entries are already loaded for a supplier.
  */
 async function getExistingCount(client, supplierSource) {
@@ -961,6 +1080,22 @@ async function main() {
     return;
   }
 
+  // ── Prices-only mode ──
+  if (intercarsPricesFile && !intercarsFile) {
+    if (!intercarsPricesFile.toLowerCase().endsWith('.csv')) {
+      console.error(`Error: Intercars StockPrice file must be a CSV file. Found: ${intercarsPricesFile}`);
+      process.exit(1);
+    }
+    const client = await pool.connect();
+    try {
+      await streamAndUpdateStockPrices(client, intercarsPricesFile);
+    } finally {
+      client.release();
+    }
+    await pool.end();
+    return;
+  }
+
   // ── Load + Analyze mode ──
   if (!intercarsFile && !autoplusFile && !analyzeOnly) {
     console.error('Error: Provide at least one CSV file (--intercars, --autoplus) or use --analyze-only');
@@ -976,10 +1111,6 @@ async function main() {
   if (intercarsPricesFile && !intercarsPricesFile.toLowerCase().endsWith('.csv')) {
     console.error(`Error: Intercars StockPrice file must be a CSV file. Found: ${intercarsPricesFile}`);
     console.error('   Please convert Excel files (.xlsx) to CSV format first.');
-    process.exit(1);
-  }
-  if (intercarsPricesFile && !intercarsFile) {
-    console.error('Error: --intercars-prices requires --intercars (need ProductInformation CSV to match prices to)');
     process.exit(1);
   }
   if (autoplusFile && !autoplusFile.toLowerCase().endsWith('.csv')) {
